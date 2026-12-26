@@ -1,0 +1,40 @@
+import unittest
+
+import torch
+
+from image_codec.codec import HEADER, decode, encode, to_pil
+from image_codec.model import LATENT_CHANNELS, TileCodec, restore_tiles, tiles
+
+
+class CodecTests(unittest.TestCase):
+    def test_padding_preserves_every_original_pixel(self):
+        image = torch.rand(3, 63, 135)
+        blocks = tiles(image)
+        self.assertEqual(blocks.shape, (3, 3, 64, 64))
+        torch.testing.assert_close(restore_tiles(blocks, 63, 135), image)
+
+    def test_network_and_bitstream_agree_at_every_rate(self):
+        identifier = b"a" * 16
+        image = torch.rand(3, 66, 131)
+        for channels in LATENT_CHANNELS:
+            with self.subTest(channels=channels):
+                model = TileCodec(channels).eval()
+                stream = encode(image, model, identifier)
+                restored = decode(stream, model, identifier)
+                expected = restore_tiles(model(tiles(image)).detach(), 66, 131)
+                torch.testing.assert_close(restored, expected)
+                self.assertEqual(to_pil(restored).size, (131, 66))
+
+    def test_decoder_rejects_mismatched_and_incomplete_files(self):
+        model = TileCodec(4).eval()
+        identifier = b"a" * 16
+        stream = encode(torch.zeros(3, 64, 64), model, identifier)
+        with self.assertRaises(ValueError):
+            decode(stream, model, b"b" * 16)
+        for broken in (stream[:HEADER.size], stream[:-2], stream + b"x"):
+            with self.subTest(length=len(broken)), self.assertRaises(ValueError):
+                decode(broken, model, identifier)
+
+
+if __name__ == "__main__":
+    unittest.main()
