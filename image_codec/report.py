@@ -8,7 +8,8 @@ def read_rows(path):
 
 
 def number(value, digits=2):
-    return f"{float(value):.{digits}f}".replace(".", ",")
+    rounded = round(float(value), digits)
+    return f"{0 if rounded == 0 else rounded:.{digits}f}".replace(".", ",")
 
 
 def write_report(output, runs, pyramid_runs=None):
@@ -101,8 +102,9 @@ def write_report(output, runs, pyramid_runs=None):
             lines.append(
                 f"Замена обычного кода из 1024 чисел на цветовую основу с остатком изменила PSNR "
                 f"на {number(difference)} дБ. Фактический битрейт изменился с "
-                f"{number(plain['bpp'], 3)} до {number(pyramid['bpp'], 3)}."
+                f"{number(plain['bpp'], 3)} до {number(pyramid['bpp'], 3)} бит/пиксель."
             )
+        lines.append("")
     for baseline in ("JPEG", "WebP"):
         differences = [
             float(row["psnr_difference"]) for row in matched if row["baseline"] == baseline and row["psnr_difference"]
