@@ -55,6 +55,48 @@ class TileCodec(nn.Module):
         return self.decoder(fake_quantize(self.encoder(image)))
 
 
+class PyramidEncoder(nn.Module):
+    def __init__(self, residual):
+        super().__init__()
+        self.residual = residual
+
+    def forward(self, image):
+        base = F.avg_pool2d(image, 4)
+        enlarged = F.interpolate(base, scale_factor=4, mode="bilinear", align_corners=False)
+        low_band = F.pixel_unshuffle(base * 2 - 1, 2)
+        return torch.cat((low_band, self.residual(image - enlarged)), dim=1)
+
+
+class PyramidDecoder(nn.Module):
+    def __init__(self, residual):
+        super().__init__()
+        self.residual = residual
+        nn.init.zeros_(residual[-2].weight)
+        nn.init.zeros_(residual[-2].bias)
+
+    def forward(self, latent):
+        base = (F.pixel_shuffle(latent[:, :12], 2) + 1) / 2
+        enlarged = F.interpolate(base, scale_factor=4, mode="bilinear", align_corners=False)
+        correction = (self.residual(latent[:, 12:]) - 0.5) * 0.5
+        return (enlarged + correction).clamp(0, 1)
+
+
+class PyramidCodec(TileCodec):
+    def __init__(self):
+        super().__init__(4)
+        self.channels = 16
+        self.encoder = PyramidEncoder(self.encoder)
+        self.decoder = PyramidDecoder(self.decoder)
+
+
+def build_model(channels, architecture="plain"):
+    if architecture == "plain":
+        return TileCodec(channels)
+    if architecture == "pyramid" and channels == 16:
+        return PyramidCodec()
+    raise ValueError(f"Unknown configuration: {architecture}, {channels} channels")
+
+
 def tiles(image):
     _, height, width = image.shape
     rows = (height + TILE_SIZE - 1) // TILE_SIZE

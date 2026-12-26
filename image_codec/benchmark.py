@@ -13,7 +13,7 @@ from torchvision.transforms.functional import pil_to_tensor
 
 from .codec import HEADER, decode, encode, load_model, read_image, to_pil
 from .data import tiny_image_splits
-from .model import LATENT_CHANNELS, LATENT_SIDE, TILE_SIZE
+from .model import LATENT_CHANNELS, LATENT_SIDE, TILE_SIZE, restore_tiles, tiles
 from .report import read_rows, write_report
 from .training import save_rows
 
@@ -52,28 +52,43 @@ def conventional(image, image_format, quality):
         return size, restored.convert("RGB")
 
 
+@torch.inference_mode()
+def reconstruct_without_rounding(image, model):
+    device = next(model.parameters()).device
+    blocks = [
+        model.decoder(model.encoder(batch.to(device))).cpu()
+        for batch in tiles(image).split(32)
+    ]
+    return to_pil(restore_tiles(torch.cat(blocks), *image.shape[-2:]))
+
+
 def assess(dataset, paths, models):
     results = []
     examples = []
+    quantization = defaultdict(list)
     example_indices = {index * len(paths) // min(3, len(paths)) for index in range(min(3, len(paths)))}
     for index, path in enumerate(paths):
         image = read_image(path)
         pil = to_pil(image)
         pixels = pil.width * pil.height
         decoded = {}
-        for values, (model, identifier) in models.items():
+        for (method, values), (model, identifier, _) in models.items():
             stream = encode(image, model, identifier)
             restored = to_pil(decode(stream, model, identifier))
             blocks = math.ceil(pil.height / TILE_SIZE) * math.ceil(pil.width / TILE_SIZE)
             raw_bytes = HEADER.size + blocks * values
             psnr, ssim = image_quality(image, pil_to_tensor(restored).float().div(255))
             results.append({
-                "dataset": dataset, "method": "IC64", "setting": values,
+                "dataset": dataset, "method": method, "setting": values,
                 "image": path.name, "pixels": pixels, "bytes": len(stream),
                 "uncompressed_code_bytes": raw_bytes, "psnr": psnr, "ssim": ssim,
             })
+            if index < 100:
+                plain = reconstruct_without_rounding(image, model)
+                plain_psnr, plain_ssim = image_quality(image, pil_to_tensor(plain).float().div(255))
+                quantization[method, values].append((plain_psnr, psnr, plain_ssim, ssim))
             if index in example_indices:
-                decoded[("IC64", values)] = (len(stream), restored)
+                decoded[method, values] = (len(stream), restored)
         for format_name in ("JPEG", "WebP"):
             for setting in QUALITY_LEVELS:
                 size, restored = conventional(pil, format_name, setting)
@@ -86,8 +101,9 @@ def assess(dataset, paths, models):
                 if index in example_indices:
                     decoded[(format_name, setting)] = (size, restored)
         if index in example_indices:
-            target_size, target = decoded[("IC64", max(models))]
-            panels = [("Исходник", pil), (f"IC64 · {target_size} Б", target)]
+            method, values = max(models, key=lambda key: (key[0] != "IC64", key[1]))
+            target_size, target = decoded[method, values]
+            panels = [("Исходник", pil), (f"{method} · {target_size} Б", target)]
             for format_name in ("JPEG", "WebP"):
                 size, restored = min(
                     (decoded[(format_name, setting)] for setting in QUALITY_LEVELS),
@@ -97,7 +113,15 @@ def assess(dataset, paths, models):
             examples.append(panels)
         if (index + 1) % 100 == 0 or index + 1 == len(paths):
             print(f"{dataset}: {index + 1}/{len(paths)}", flush=True)
-    return results, examples
+    ablation = []
+    for (method, values), measured in quantization.items():
+        plain, quantized, plain_ssim, quantized_ssim = np.mean(measured, axis=0)
+        ablation.append({
+            "dataset": dataset, "method": method, "latent_values": values, "images": len(measured),
+            "float_psnr": plain, "int8_psnr": quantized, "psnr_difference": quantized - plain,
+            "float_ssim": plain_ssim, "int8_ssim": quantized_ssim,
+        })
+    return results, examples, ablation
 
 
 def summarize(results):
@@ -108,7 +132,7 @@ def summarize(results):
     for (dataset, method, setting), rows in sorted(groups.items()):
         pixels = sum(row["pixels"] for row in rows)
         bytes_total = sum(row["bytes"] for row in rows)
-        raw_code = sum(row["uncompressed_code_bytes"] for row in rows) if method == "IC64" else 0
+        raw_code = sum(row["uncompressed_code_bytes"] for row in rows) if method.startswith("IC64") else 0
         summary.append({
             "dataset": dataset, "method": method, "setting": setting,
             "images": len(rows), "bpp": 8 * bytes_total / pixels,
@@ -122,7 +146,7 @@ def summarize(results):
 
 def matched_rates(results):
     rows = []
-    for learned in (row for row in results if row["method"] == "IC64"):
+    for learned in (row for row in results if row["method"].startswith("IC64")):
         rate = learned["bpp"]
         for method in ("JPEG", "WebP"):
             baseline = sorted(
@@ -134,7 +158,8 @@ def matched_rates(results):
             psnr = float(np.interp(rate, points, [row["psnr"] for row in baseline])) if comparable else None
             ssim = float(np.interp(rate, points, [row["ssim"] for row in baseline])) if comparable else None
             rows.append({
-                "dataset": learned["dataset"], "latent_values": learned["setting"], "bpp": rate,
+                "dataset": learned["dataset"], "method": learned["method"],
+                "latent_values": learned["setting"], "bpp": rate,
                 "baseline": method, "baseline_psnr": psnr, "ic64_psnr": learned["psnr"],
                 "psnr_difference": learned["psnr"] - psnr if comparable else None,
                 "baseline_ssim": ssim, "ic64_ssim": learned["ssim"],
@@ -147,7 +172,7 @@ def save_figures(output, summary, all_examples):
     figure, axes = plt.subplots(len(all_examples), 2, figsize=(10, 3.9 * len(all_examples)), squeeze=False, layout="constrained")
     for (dataset, examples), row in zip(all_examples.items(), axes):
         for panel, metric in zip(row, ("psnr", "ssim")):
-            for method in ("IC64", "JPEG", "WebP"):
+            for method in dict.fromkeys(entry["method"] for entry in summary):
                 points = sorted(
                     (entry for entry in summary if entry["dataset"] == dataset and entry["method"] == method),
                     key=lambda entry: entry["bpp"],
@@ -171,15 +196,16 @@ def save_figures(output, summary, all_examples):
     plt.close(figure)
 
 
-def save_training_plot(output, runs, models):
+def save_training_plot(output, models):
     figure, axes = plt.subplots(1, 2, figsize=(10, 4), layout="constrained")
-    for values in models:
-        rows = read_rows(runs / f"latent-{values}" / "epochs.csv")
+    for (method, values), (_, _, directory) in models.items():
+        rows = read_rows(directory / "epochs.csv")
         for axis, key, title in (
             (axes[0], "train_mse", "Обучение"),
             (axes[1], "validation_mse", "Валидация"),
         ):
-            axis.plot([int(row["epoch"]) for row in rows], [float(row[key]) for row in rows], "o-", label=str(values))
+            label = str(values) if method == "IC64" else method
+            axis.plot([int(row["epoch"]) for row in rows], [float(row[key]) for row in rows], "o-", label=label)
             axis.set(title=title, xlabel="Эпоха", ylabel="MSE")
             axis.legend(title="Чисел на блок")
     figure.savefig(output / "training_curves.png", dpi=150)
@@ -191,6 +217,7 @@ def main():
     parser.add_argument("--data", type=Path, default=Path("data/tiny-imagenet-200"))
     parser.add_argument("--kodak", type=Path, default=Path("data/kodak"))
     parser.add_argument("--runs", type=Path, default=Path("data/runs"))
+    parser.add_argument("--pyramid-runs", type=Path, help="Папка обучения пирамидального варианта")
     parser.add_argument("--output", type=Path, default=Path("data/benchmark"))
     parser.add_argument("--device", choices=("cpu", "mps", "cuda"), default="cpu")
     parser.add_argument("--channels", type=int, nargs="+", choices=LATENT_CHANNELS, default=LATENT_CHANNELS)
@@ -202,13 +229,16 @@ def main():
         parser.error("--limit должен быть положительным")
     models = {}
     configs = set()
-    for channels in args.channels:
-        values = LATENT_SIDE**2 * channels
-        path = args.runs / f"latent-{values}" / "best.pt"
+    choices = [("IC64", LATENT_SIDE**2 * channels, args.runs) for channels in args.channels]
+    if args.pyramid_runs is not None:
+        choices.append(("IC64-пирамида", 1024, args.pyramid_runs))
+    for method, values, runs in choices:
+        directory = runs / f"latent-{values}"
+        path = directory / "best.pt"
         model, identifier = load_model(path, args.device)
         settings = torch.load(path, weights_only=True, map_location="cpu")["config"]
         configs.add((settings["classes"], settings["seed"]))
-        models[values] = model, identifier
+        models[method, values] = model, identifier, directory
     if len(configs) != 1:
         parser.error("Все кодеки должны быть обучены на одном разбиении")
     classes, seed = configs.pop()
@@ -218,18 +248,20 @@ def main():
         parser.error("В папке Kodak должно быть 24 изображения")
 
     args.output.mkdir(parents=True, exist_ok=True)
-    details, all_examples = [], {}
+    details, ablation, all_examples = [], [], {}
     for name, paths in (("TinyImageNet", tiny), ("Kodak", kodak)):
-        rows, previews = assess(name, paths[:args.limit], models)
+        rows, previews, quantization = assess(name, paths[:args.limit], models)
         details.extend(rows)
+        ablation.extend(quantization)
         all_examples[name] = previews
     summary = summarize(details)
     save_rows(args.output / "per_image.csv", details)
     save_rows(args.output / "comparison.csv", summary)
     save_rows(args.output / "matched_rates.csv", matched_rates(summary))
+    save_rows(args.output / "quantization.csv", ablation)
     save_figures(args.output, summary, all_examples)
-    save_training_plot(args.output, args.runs, models)
-    write_report(args.output, args.runs)
+    save_training_plot(args.output, models)
+    write_report(args.output, args.runs, args.pyramid_runs)
 
 
 if __name__ == "__main__":

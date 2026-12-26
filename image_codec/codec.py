@@ -9,7 +9,7 @@ import torch
 from PIL import Image, ImageOps
 from torchvision.transforms.functional import pil_to_tensor
 
-from .model import LATENT_CHANNELS, LATENT_SIDE, TILE_SIZE, TileCodec, quantize, restore_tiles, tiles
+from .model import LATENT_CHANNELS, LATENT_SIDE, TILE_SIZE, build_model, quantize, restore_tiles, tiles
 
 
 HEADER = struct.Struct(">4sBBII16s")
@@ -29,7 +29,7 @@ def checked_grid(height, width):
 def load_model(path, device):
     weights = Path(path).read_bytes()
     checkpoint = torch.load(io.BytesIO(weights), weights_only=True, map_location="cpu")
-    model = TileCodec(checkpoint["channels"])
+    model = build_model(checkpoint["channels"], checkpoint.get("architecture", "plain"))
     model.load_state_dict(checkpoint["model"])
     return model.to(device).eval(), hashlib.sha256(weights).digest()[:16]
 

@@ -8,7 +8,7 @@ from torch.nn import functional as F
 from torch.utils.data import DataLoader
 
 from .data import TileDataset, tiny_image_splits
-from .model import LATENT_CHANNELS, LATENT_SIDE, TileCodec
+from .model import LATENT_CHANNELS, LATENT_SIDE, build_model
 
 
 def save_rows(path, rows):
@@ -55,8 +55,10 @@ def fit(channels, args, train, validation):
         "channels": channels, "classes": args.classes, "seed": args.seed,
         "dataset": str(args.data.resolve()), "epochs": args.epochs, "batch_size": args.batch_size,
     }
+    if args.architecture != "plain":
+        config["architecture"] = args.architecture
     torch.manual_seed(args.seed)
-    model = TileCodec(channels).to(args.device)
+    model = build_model(channels, args.architecture).to(args.device)
     optimizer = torch.optim.AdamW(model.parameters(), lr=0.001)
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, args.epochs, eta_min=0.00005)
     valid_loader = DataLoader(validation, batch_size=args.batch_size)
@@ -87,7 +89,10 @@ def fit(channels, args, train, validation):
         rows.append(row)
         if validation_mse < best:
             best = validation_mse
-            save_weights(best_path, {"channels": channels, "model": model.state_dict(), "row": row, "config": config})
+            save_weights(best_path, {
+                "channels": channels, "architecture": args.architecture, "model": model.state_dict(),
+                "row": row, "config": config,
+            })
         scheduler.step()
         save_weights(state_path, {
             "config": config, "model": model.state_dict(), "optimizer": optimizer.state_dict(),
@@ -117,9 +122,12 @@ def main():
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--device", choices=("cpu", "mps", "cuda"), default="cpu")
     parser.add_argument("--channels", type=int, nargs="+", choices=LATENT_CHANNELS, default=LATENT_CHANNELS)
+    parser.add_argument("--architecture", choices=("plain", "pyramid"), default="plain")
     args = parser.parse_args()
     if args.epochs < 1 or args.batch_size < 1 or len(set(args.channels)) != len(args.channels):
         parser.error("Нужны положительные параметры обучения и неповторяющиеся размеры кода")
+    if args.architecture == "pyramid" and args.channels != [16]:
+        parser.error("Пирамидальный кодек использует --channels 16")
     splits = tiny_image_splits(args.data, args.classes, args.seed)
     args.output.mkdir(parents=True, exist_ok=True)
     save_rows(args.output / "splits.csv", [
