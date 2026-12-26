@@ -2,7 +2,7 @@ import unittest
 
 import torch
 
-from image_codec.codec import HEADER, decode, encode, to_pil
+from image_codec.codec import HEADER, MAGIC, VERSION, decode, encode, to_pil
 from image_codec.model import LATENT_CHANNELS, TileCodec, fake_quantize, restore_tiles, tiles
 
 
@@ -38,7 +38,8 @@ class CodecTests(unittest.TestCase):
         stream = encode(torch.zeros(3, 64, 64), model, identifier)
         with self.assertRaises(ValueError):
             decode(stream, model, b"b" * 16)
-        for broken in (stream[:HEADER.size], stream[:-2], stream + b"x"):
+        excessive_padding = HEADER.pack(MAGIC, VERSION, 4, 1, 16_777_216, identifier) + stream[HEADER.size:]
+        for broken in (stream[:HEADER.size], stream[:-2], stream + b"x", excessive_padding):
             with self.subTest(length=len(broken)), self.assertRaises(ValueError):
                 decode(broken, model, identifier)
 

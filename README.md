@@ -15,7 +15,25 @@ python3 -m pip install -r requirements.txt
 python3 -m unittest discover -s tests -v
 ```
 
+Распакуйте Tiny ImageNet в `data/tiny-imagenet-200/`. Для обучения используются 16 классов, выбранных с seed 42. Каждая папка исходного `train` делится в пропорции 90/10. Размеченный `val` из архива оставлен для итогового сравнения. Все три размера кода обучаются с одинаковыми настройками, MSE и квантованием в прямом проходе. [Tiny ImageNet](https://zenodo.org/records/10720917)
+
 ```bash
-python3 -m image_codec encode --weights data/model.pt --input data/original.png --output data/image.ic64
-python3 -m image_codec decode --weights data/model.pt --input data/image.ic64 --output data/restored.png
+python3 -m image_codec.training --device mps
 ```
+
+Для NVIDIA подставьте `--device cuda`, для процессора — `--device cpu`. По завершении в `data/runs/latent-256/`, `latent-512/` и `latent-1024/` будут журналы `epochs.csv` и лучшие веса `best.pt`. Повторный запуск с теми же настройками продолжает обучение.
+
+Две команды ниже можно выполнить в разных процессах. Для декодирования нужны файл IC64 и веса того же размера кода из того же обучения.
+
+```bash
+python3 -m image_codec encode --weights data/runs/latent-1024/best.pt --input data/original.png --output data/image.ic64
+python3 -m image_codec decode --weights data/runs/latent-1024/best.pt --input data/image.ic64 --output data/restored.png
+```
+
+Для сравнения поместите 24 файла `kodim01.png` … `kodim24.png` в `data/kodak/`. [Набор Kodak](https://r0k.us/graphics/kodak/)
+
+```bash
+python3 -m image_codec.benchmark --device mps
+```
+
+В `data/benchmark/` сохранятся таблицы, кривые обучения, график битрейта и качества, а также примеры восстановления. В `matched_rates.csv` качество JPEG и WebP интерполируется только там, где их измеренный битрейт покрывает соответствующий битрейт IC64.

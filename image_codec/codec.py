@@ -18,6 +18,14 @@ VERSION = 1
 MAX_PIXELS = 16_777_216
 
 
+def checked_grid(height, width):
+    rows = (height + TILE_SIZE - 1) // TILE_SIZE
+    columns = (width + TILE_SIZE - 1) // TILE_SIZE
+    if height < 1 or width < 1 or rows * columns * TILE_SIZE**2 > MAX_PIXELS:
+        raise ValueError("Invalid dimensions or image exceeds the format's pixel limit")
+    return rows, columns
+
+
 def load_model(path, device):
     weights = Path(path).read_bytes()
     checkpoint = torch.load(io.BytesIO(weights), weights_only=True, map_location="cpu")
@@ -29,8 +37,7 @@ def load_model(path, device):
 def read_image(path):
     with Image.open(path) as image:
         image = ImageOps.exif_transpose(image)
-        if image.height * image.width > MAX_PIXELS:
-            raise ValueError("Image exceeds the format's pixel limit")
+        checked_grid(image.height, image.width)
         return pil_to_tensor(image.convert("RGB")).float().div(255)
 
 
@@ -44,8 +51,9 @@ def encode(image, model, model_id, batch_size=32):
     if image.ndim != 3 or image.shape[0] != 3:
         raise ValueError("Expected an RGB tensor with dimensions C × H × W")
     _, height, width = image.shape
-    if not 0 < height * width <= MAX_PIXELS or len(model_id) != 16 or batch_size < 1:
-        raise ValueError("Invalid image dimensions, model identifier or batch size")
+    checked_grid(height, width)
+    if len(model_id) != 16 or batch_size < 1:
+        raise ValueError("Invalid model identifier or batch size")
     device = next(model.parameters()).device
     codes = [quantize(model.encoder(blocks.to(device))).cpu().numpy().tobytes()
              for blocks in tiles(image).split(batch_size)]
@@ -60,12 +68,11 @@ def decode(stream, model, model_id, batch_size=32):
     magic, version, channels, height, width, fingerprint = HEADER.unpack_from(stream)
     if magic != MAGIC or version != VERSION:
         raise ValueError("Unknown format or version")
-    if channels not in LATENT_CHANNELS or not 0 < height * width <= MAX_PIXELS:
-        raise ValueError("Invalid latent size or dimensions")
+    rows, columns = checked_grid(height, width)
+    if channels not in LATENT_CHANNELS:
+        raise ValueError("Invalid latent size")
     if fingerprint != model_id or channels != model.channels:
         raise ValueError("The decoder checkpoint differs from the one used to encode the image")
-    rows = (height + TILE_SIZE - 1) // TILE_SIZE
-    columns = (width + TILE_SIZE - 1) // TILE_SIZE
     expected = rows * columns * channels * LATENT_SIDE**2
     inflater = zlib.decompressobj()
     try:
