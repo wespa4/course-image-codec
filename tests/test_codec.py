@@ -3,10 +3,17 @@ import unittest
 import torch
 
 from image_codec.codec import HEADER, decode, encode, to_pil
-from image_codec.model import LATENT_CHANNELS, TileCodec, restore_tiles, tiles
+from image_codec.model import LATENT_CHANNELS, TileCodec, fake_quantize, restore_tiles, tiles
 
 
 class CodecTests(unittest.TestCase):
+    def test_training_keeps_gradient_through_quantization(self):
+        latent = torch.tensor([0.11, -0.75], requires_grad=True)
+        quantized = fake_quantize(latent)
+        quantized.sum().backward()
+        torch.testing.assert_close(latent.grad, torch.ones_like(latent))
+        torch.testing.assert_close(quantized.detach() * 127, (latent.detach() * 127).round())
+
     def test_padding_preserves_every_original_pixel(self):
         image = torch.rand(3, 63, 135)
         blocks = tiles(image)
